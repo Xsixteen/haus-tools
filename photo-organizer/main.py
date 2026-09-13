@@ -5,6 +5,7 @@ Photo Organizer - A tool to manage and organize photos
 
 import os
 import hashlib
+import shutil
 from pathlib import Path
 from datetime import datetime
 import time
@@ -84,7 +85,7 @@ def get_operation_mode():
     """
     print("\n" + "="*60)
     print("Select operation mode:")
-    print("  1. Find duplicates (output to duplicates.txt)")
+    print("  1. Find duplicates (output to duplicates.md)")
     print("  2. Move files to a new directory")
     print("  3. Dry run - Organize by date bins (report only)")
     print("="*60)
@@ -133,7 +134,8 @@ def find_duplicates(directories):
         directories: List of directory paths to scan
 
     Returns:
-        Dictionary mapping checksums to lists of file paths
+        Tuple of (checksum_map, file_count) where checksum_map is a dictionary
+        mapping checksums to lists of file paths, and file_count is total files scanned
     """
     checksum_map = {}
     file_count = 0
@@ -163,42 +165,79 @@ def find_duplicates(directories):
                     checksum_map[checksum].append(filepath)
 
     print(f"\nTotal files processed: {file_count}")
-    return checksum_map
+    return checksum_map, file_count
 
 
-def write_duplicates_report(checksum_map, output_file="duplicates.txt"):
+def write_duplicates_report(checksum_map, total_files_scanned, output_file="duplicates.md"):
     """
-    Write duplicate files to output file.
+    Write duplicate files report in markdown format.
 
     Args:
         checksum_map: Dictionary mapping checksums to file paths
-        output_file: Output filename (default: duplicates.txt)
+        total_files_scanned: Total number of files scanned
+        output_file: Output filename (default: duplicates.md)
+
+    Returns:
+        Tuple of (duplicates_found, duplicate_count, unique_files_count)
     """
     duplicates_found = False
     duplicate_count = 0
+    duplicate_groups = 0
 
     with open(output_file, 'w') as f:
-        f.write("PHOTO ORGANIZER - DUPLICATE FILES REPORT\n")
-        f.write("="*70 + "\n\n")
+        f.write("# Photo Organizer - Duplicate Files Report\n\n")
+        f.write(f"*Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}*\n\n")
+        f.write("---\n\n")
 
+        # Calculate summary statistics
         for checksum, filepaths in checksum_map.items():
             if len(filepaths) > 1:
                 duplicates_found = True
                 duplicate_count += len(filepaths) - 1
+                duplicate_groups += 1
 
-                f.write(f"Checksum: {checksum}\n")
-                f.write(f"Duplicate count: {len(filepaths)}\n")
-                f.write("Files:\n")
+        unique_files_count = len(checksum_map)
+        total_duplicate_files = sum(len(paths) for paths in checksum_map.values() if len(paths) > 1)
 
-                for filepath in filepaths:
-                    f.write(f"  - {filepath}\n")
-
-                f.write("\n" + "-"*70 + "\n\n")
+        # Write summary section
+        f.write("## Summary\n\n")
+        f.write(f"**Total files scanned:** {total_files_scanned}  \n")
+        f.write(f"**Unique files:** {unique_files_count}  \n")
+        f.write(f"**Duplicate groups:** {duplicate_groups}  \n")
+        f.write(f"**Total duplicate files:** {duplicate_count}  \n")
+        f.write(f"**Space wasted by duplicates:** ~{duplicate_count} file(s)  \n\n")
 
         if not duplicates_found:
-            f.write("No duplicates found.\n")
+            f.write("✓ **No duplicates found!**\n\n")
+        else:
+            f.write(f"⚠️ **Found {duplicate_count} duplicate file(s) across {duplicate_groups} group(s)**\n\n")
 
-    return duplicates_found, duplicate_count
+        f.write("---\n\n")
+
+        # Write detailed duplicate information
+        if duplicates_found:
+            f.write("## Duplicate Details\n\n")
+
+            # Sort by number of duplicates (most duplicates first)
+            sorted_checksums = sorted(
+                [(checksum, paths) for checksum, paths in checksum_map.items() if len(paths) > 1],
+                key=lambda x: len(x[1]),
+                reverse=True
+            )
+
+            for checksum, filepaths in sorted_checksums:
+                f.write(f"### Duplicate Group ({len(filepaths)} files)\n\n")
+                f.write(f"**Checksum:** `{checksum}`  \n")
+                f.write(f"**Files sharing this checksum:** {len(filepaths)}  \n")
+                f.write(f"**Duplicate count:** {len(filepaths) - 1}  \n\n")
+
+                f.write("**Files:**\n\n")
+                for filepath in filepaths:
+                    f.write(f"- `{filepath}`\n")
+
+                f.write("\n---\n\n")
+
+    return duplicates_found, duplicate_count, unique_files_count
 
 
 def get_output_directory():
@@ -280,7 +319,8 @@ def scan_and_bin_files(input_directories):
         input_directories: List of directories to scan
 
     Returns:
-        Dictionary mapping bin tuples to lists of (filepath, checksum, date) tuples
+        Tuple of (bins, file_count) where bins is a dictionary mapping bin tuples
+        to lists of (filepath, checksum, date) tuples, and file_count is total files scanned
     """
     bins = {}
     file_count = 0
@@ -322,7 +362,7 @@ def scan_and_bin_files(input_directories):
                 bins[bin_tuple].append((filepath, checksum, creation_date))
 
     print(f"\nTotal files processed: {file_count}")
-    return bins
+    return bins, file_count
 
 
 def scan_output_directory(output_directory):
@@ -362,15 +402,138 @@ def scan_output_directory(output_directory):
     return checksum_map
 
 
-def write_dryrun_markdown_report(bins, output_checksums, output_file="dryrun.md"):
+def move_files_to_bins(bins, output_checksums, output_directory):
+    """
+    Move files to their appropriate bins in the output directory.
+    Skips duplicate files (files already in output directory based on checksum).
+    Uses copy-verify-delete approach for data integrity.
+
+    Args:
+        bins: Dictionary mapping bin tuples to lists of (filepath, checksum, date) tuples
+        output_checksums: Dictionary mapping checksums to existing output files
+        output_directory: Base output directory for organized files
+
+    Returns:
+        Dictionary with bin_tuple as keys and dict of moved/skipped/failed files as values
+    """
+    print("\nMoving files to output directory...")
+    print("Using copy-verify-delete for integrity protection...")
+
+    move_results = {}
+    total_moved = 0
+    total_skipped = 0
+    total_failed = 0
+
+    # Sort bins by start year
+    sorted_bins = sorted(bins.items(), key=lambda x: x[0][0] if x[0][0] else 0)
+
+    for bin_tuple, files in sorted_bins:
+        # Format bin name for directory
+        if bin_tuple[0] is None:
+            bin_name = "Before-2005"
+        else:
+            bin_name = f"{bin_tuple[0]}-{bin_tuple[1]}"
+
+        # Create bin directory if it doesn't exist
+        bin_directory = os.path.join(output_directory, bin_name)
+        os.makedirs(bin_directory, exist_ok=True)
+
+        print(f"\nProcessing bin: {bin_name}")
+
+        moved_files = []
+        skipped_files = []
+        failed_files = []
+
+        for filepath, checksum, date in files:
+            if checksum in output_checksums:
+                # Skip duplicate
+                skipped_files.append((filepath, checksum, date, output_checksums[checksum]))
+                total_skipped += 1
+            else:
+                # Move file with verification
+                filename = os.path.basename(filepath)
+                destination = os.path.join(bin_directory, filename)
+
+                # Handle filename conflicts
+                counter = 1
+                base_name, extension = os.path.splitext(filename)
+                while os.path.exists(destination):
+                    new_filename = f"{base_name}_{counter}{extension}"
+                    destination = os.path.join(bin_directory, new_filename)
+                    counter += 1
+
+                try:
+                    # Step 1: Copy file (preserving metadata)
+                    shutil.copy2(filepath, destination)
+
+                    # Step 2: Verify integrity by recalculating checksum
+                    dest_checksum = calculate_checksum(destination)
+
+                    if dest_checksum is None:
+                        # Failed to calculate checksum of destination
+                        print(f"  ✗ Failed to verify {filename}: could not calculate checksum")
+                        os.remove(destination)  # Clean up partial copy
+                        failed_files.append((filepath, checksum, date, "checksum_calculation_failed"))
+                        total_failed += 1
+                    elif dest_checksum != checksum:
+                        # Checksum mismatch - corruption detected!
+                        print(f"  ✗ Verification failed for {filename}: checksum mismatch")
+                        os.remove(destination)  # Clean up corrupted copy
+                        failed_files.append((filepath, checksum, date, "checksum_mismatch"))
+                        total_failed += 1
+                    else:
+                        # Step 3: Verification passed - safe to delete source
+                        os.remove(filepath)
+                        moved_files.append((filepath, destination, checksum, date))
+                        total_moved += 1
+
+                        # Update output_checksums to track newly moved files
+                        output_checksums[checksum] = destination
+
+                        if total_moved % 10 == 0:
+                            print(f"  Moved {total_moved} files...")
+
+                except Exception as e:
+                    print(f"  ✗ Error moving {filepath}: {e}")
+                    # Clean up destination if it exists
+                    if os.path.exists(destination):
+                        try:
+                            os.remove(destination)
+                        except:
+                            pass
+                    failed_files.append((filepath, checksum, date, str(e)))
+                    total_failed += 1
+
+        move_results[bin_tuple] = {
+            'moved': moved_files,
+            'skipped': skipped_files,
+            'failed': failed_files
+        }
+
+    print(f"\n✓ Total files moved: {total_moved}")
+    print(f"✓ Total duplicates skipped: {total_skipped}")
+    if total_failed > 0:
+        print(f"✗ Total verification failures: {total_failed}")
+
+    return move_results
+
+
+def write_dryrun_markdown_report(bins, output_checksums, total_files_scanned, output_file="dryrun.md"):
     """
     Write dry run report in markdown format.
 
     Args:
         bins: Dictionary mapping bin tuples to lists of file info
         output_checksums: Dictionary mapping checksums to existing output files
+        total_files_scanned: Total number of files scanned from input directories
         output_file: Output filename (default: dryrun.md)
+
+    Returns:
+        Tuple of (total_files_to_move, total_duplicates, is_verified)
     """
+    # Create a copy to simulate tracking files as they would be moved
+    simulated_checksums = output_checksums.copy()
+
     with open(output_file, 'w') as f:
         f.write("# Photo Organizer - Dry Run Report\n\n")
         f.write(f"*Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}*\n\n")
@@ -396,10 +559,12 @@ def write_dryrun_markdown_report(bins, output_checksums, output_file="dryrun.md"
             files_to_move = []
 
             for filepath, checksum, date in files:
-                if checksum in output_checksums:
-                    duplicates.append((filepath, checksum, date, output_checksums[checksum]))
+                if checksum in simulated_checksums:
+                    duplicates.append((filepath, checksum, date, simulated_checksums[checksum]))
                 else:
                     files_to_move.append((filepath, checksum, date))
+                    # Simulate tracking this file as "moved" for subsequent duplicates
+                    simulated_checksums[checksum] = filepath
 
             # Write summary
             f.write(f"**Total files:** {len(files)}  \n")
@@ -429,13 +594,148 @@ def write_dryrun_markdown_report(bins, output_checksums, output_file="dryrun.md"
 
             f.write("---\n\n")
 
+        # Verify counts
+        files_in_bins = total_files_to_move + total_duplicates
+        is_verified = (files_in_bins == total_files_scanned)
+        verification_symbol = "✓" if is_verified else "✗"
+        verification_status = "VERIFIED" if is_verified else "FAILED"
+
         # Write summary
         f.write("## Summary\n\n")
-        f.write(f"**Total files to move:** {total_files_to_move}  \n")
-        f.write(f"**Total duplicates (skipped):** {total_duplicates}  \n")
-        f.write(f"**Total bins:** {len(sorted_bins)}  \n")
+        f.write(f"**Total files scanned:** {total_files_scanned}  \n")
+        f.write(f"**Files to move:** {total_files_to_move}  \n")
+        f.write(f"**Duplicates (skipped):** {total_duplicates}  \n")
+        f.write(f"**Total bins:** {len(sorted_bins)}  \n\n")
 
-    return total_files_to_move, total_duplicates
+        # Write verification section
+        f.write("### Verification\n\n")
+        f.write(f"**Files to move + Duplicates = Files scanned**  \n")
+        f.write(f"{total_files_to_move} + {total_duplicates} = {files_in_bins}  \n\n")
+        f.write(f"**Status:** {verification_symbol} {verification_status}  \n\n")
+
+        if not is_verified:
+            f.write(f"*Warning: Count mismatch detected. Expected {total_files_scanned} but got {files_in_bins}.*  \n")
+
+    return total_files_to_move, total_duplicates, is_verified
+
+
+def write_move_report(move_results, total_files_scanned, output_directory, output_file="movereport.md"):
+    """
+    Write move operation report in markdown format.
+
+    Args:
+        move_results: Dictionary with bin_tuple keys and dict of moved/skipped/failed files
+        total_files_scanned: Total number of files scanned from input directories
+        output_directory: Base output directory where files were moved
+        output_file: Output filename (default: movereport.md)
+
+    Returns:
+        Tuple of (total_moved, total_skipped, total_failed, is_verified)
+    """
+    with open(output_file, 'w') as f:
+        f.write("# Photo Organizer - Move Report\n\n")
+        f.write(f"*Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}*\n\n")
+        f.write(f"**Output Directory:** `{output_directory}`\n\n")
+        f.write("---\n\n")
+
+        # Sort bins by start year
+        sorted_bins = sorted(move_results.items(), key=lambda x: x[0][0] if x[0][0] else 0)
+
+        total_moved = 0
+        total_skipped = 0
+        total_failed = 0
+
+        for bin_tuple, results in sorted_bins:
+            moved_files = results['moved']
+            skipped_files = results['skipped']
+            failed_files = results.get('failed', [])
+
+            # Format bin name
+            if bin_tuple[0] is None:
+                bin_name = f"Before 2005"
+            else:
+                bin_name = f"{bin_tuple[0]}-{bin_tuple[1]}"
+
+            f.write(f"## {bin_name}\n\n")
+
+            # Write summary
+            f.write(f"**Total files:** {len(moved_files) + len(skipped_files) + len(failed_files)}  \n")
+            f.write(f"**Files moved:** {len(moved_files)}  \n")
+            f.write(f"**Duplicates (skipped):** {len(skipped_files)}  \n")
+            if failed_files:
+                f.write(f"**Verification failures:** {len(failed_files)}  \n")
+            f.write("\n")
+
+            total_moved += len(moved_files)
+            total_skipped += len(skipped_files)
+            total_failed += len(failed_files)
+
+            # Write moved files (up to 20)
+            if moved_files:
+                f.write("### Moved Files\n\n")
+                for source, destination, checksum, date in moved_files[:20]:
+                    f.write(f"- `{os.path.basename(destination)}`  \n")
+                    f.write(f"  *From: `{source}`*  \n")
+                    f.write(f"  *To: `{destination}`*  \n")
+                    f.write(f"  *Created: {date.strftime('%Y-%m-%d %H:%M:%S')}*\n\n")
+
+                if len(moved_files) > 20:
+                    f.write(f"*... and {len(moved_files) - 20} more files*\n\n")
+
+            # Write skipped duplicates
+            if skipped_files:
+                f.write("### Duplicate Files (Skipped)\n\n")
+                for source, checksum, date, existing_path in skipped_files:
+                    f.write(f"- `{source}`  \n")
+                    if existing_path:
+                        f.write(f"  *Already exists at: `{existing_path}`*  \n")
+                    f.write(f"  *Checksum: `{checksum}`*\n\n")
+
+            # Write verification failures
+            if failed_files:
+                f.write("### Verification Failures\n\n")
+                f.write("**WARNING:** These files could not be moved due to verification failures. ")
+                f.write("The source files remain in their original location.\n\n")
+                for source, checksum, date, reason in failed_files:
+                    f.write(f"- `{source}`  \n")
+                    f.write(f"  *Reason: {reason}*  \n")
+                    f.write(f"  *Checksum: `{checksum}`*\n\n")
+
+            f.write("---\n\n")
+
+        # Verify counts
+        total_processed = total_moved + total_skipped + total_failed
+        is_verified = (total_processed == total_files_scanned)
+        verification_symbol = "✓" if is_verified else "✗"
+        verification_status = "VERIFIED" if is_verified else "FAILED"
+
+        # Write summary
+        f.write("## Summary\n\n")
+        f.write(f"**Total files scanned:** {total_files_scanned}  \n")
+        f.write(f"**Files moved:** {total_moved}  \n")
+        f.write(f"**Duplicates (skipped):** {total_skipped}  \n")
+        if total_failed > 0:
+            f.write(f"**Verification failures:** {total_failed}  \n")
+        f.write(f"**Total bins:** {len(sorted_bins)}  \n\n")
+
+        # Write verification section
+        f.write("### Verification\n\n")
+        if total_failed > 0:
+            f.write(f"**Files moved + Duplicates + Failures = Files scanned**  \n")
+            f.write(f"{total_moved} + {total_skipped} + {total_failed} = {total_processed}  \n\n")
+        else:
+            f.write(f"**Files moved + Duplicates = Files scanned**  \n")
+            f.write(f"{total_moved} + {total_skipped} = {total_processed}  \n\n")
+        f.write(f"**Status:** {verification_symbol} {verification_status}  \n\n")
+
+        if not is_verified:
+            f.write(f"*Warning: Count mismatch detected. Expected {total_files_scanned} but got {total_processed}.*  \n")
+
+        if total_failed > 0:
+            f.write(f"\n**ATTENTION:** {total_failed} file(s) failed verification and were not moved. ")
+            f.write(f"Please check the verification failures section above for details.\n")
+
+    return total_moved, total_skipped, total_failed, is_verified
 
 
 def main():
@@ -458,31 +758,96 @@ def main():
         start_time = time.time()
 
         # Find duplicates
-        checksum_map = find_duplicates(directories)
+        checksum_map, total_files_scanned = find_duplicates(directories)
 
         # Write report
-        output_file = "duplicates.txt"
-        duplicates_found, duplicate_count = write_duplicates_report(checksum_map, output_file)
+        output_file = "duplicates.md"
+        duplicates_found, duplicate_count, unique_files = write_duplicates_report(
+            checksum_map, total_files_scanned, output_file
+        )
 
         # End timing
         end_time = time.time()
         elapsed_time = end_time - start_time
 
         print("\n" + "="*60)
+        print(f"✓ Total files scanned: {total_files_scanned}")
+        print(f"✓ Unique files: {unique_files}")
         if duplicates_found:
             print(f"✓ Found {duplicate_count} duplicate file(s)")
             print(f"✓ Report written to: {output_file}")
         else:
-            print("✓ No duplicates found")
+            print(f"✓ No duplicates found")
             print(f"✓ Report written to: {output_file}")
         print(f"✓ Process completed in: {format_elapsed_time(elapsed_time)}")
         print("="*60)
 
     elif mode == "move":
         print("\n" + "="*60)
-        print("MOVE MODE")
+        print("MOVE MODE - ORGANIZE BY DATE BINS")
         print("="*60)
-        print("Move functionality coming soon...")
+
+        # Get output directory
+        output_directory = get_output_directory()
+
+        # Confirm operation
+        print("\n" + "="*60)
+        print("WARNING: This will move files from source to destination.")
+        print("Duplicate files (already in output) will be skipped.")
+        print("="*60)
+        confirm = input("Do you want to proceed? (yes/no): ").strip().lower()
+
+        if confirm != "yes":
+            print("Operation cancelled.")
+            return
+
+        # Start timing
+        start_time = time.time()
+
+        # Scan and bin files from input directories
+        bins, total_files_scanned = scan_and_bin_files(directories)
+
+        # Scan output directory for existing files
+        output_checksums = scan_output_directory(output_directory)
+
+        # Move files
+        move_results = move_files_to_bins(bins, output_checksums, output_directory)
+
+        # Generate markdown report
+        output_file = "movereport.md"
+        total_moved, total_skipped, total_failed, is_verified = write_move_report(
+            move_results, total_files_scanned, output_directory, output_file
+        )
+
+        # End timing
+        end_time = time.time()
+        elapsed_time = end_time - start_time
+
+        # Display results
+        print("\n" + "="*60)
+        print(f"✓ Move operation complete")
+        print(f"✓ Total files scanned: {total_files_scanned}")
+        print(f"✓ Files moved: {total_moved}")
+        print(f"✓ Duplicates (skipped): {total_skipped}")
+        if total_failed > 0:
+            print(f"✗ Verification failures: {total_failed}")
+
+        # Verification status
+        verification_symbol = "✓" if is_verified else "✗"
+        verification_color = "32" if is_verified else "31"  # Green or Red
+        print(f"{verification_symbol} Verification: \033[{verification_color}m{'PASSED' if is_verified else 'FAILED'}\033[0m")
+        if total_failed > 0:
+            print(f"  ({total_moved} + {total_skipped} + {total_failed} = {total_moved + total_skipped + total_failed})")
+        else:
+            print(f"  ({total_moved} + {total_skipped} = {total_moved + total_skipped})")
+
+        print(f"✓ Report written to: {output_file}")
+        print(f"✓ Process completed in: {format_elapsed_time(elapsed_time)}")
+
+        if total_failed > 0:
+            print(f"\n⚠  WARNING: {total_failed} file(s) failed verification and remain in original location.")
+            print(f"⚠  Check {output_file} for details.")
+
         print("="*60)
 
     elif mode == "dryrun":
@@ -497,23 +862,34 @@ def main():
         start_time = time.time()
 
         # Scan and bin files from input directories
-        bins = scan_and_bin_files(directories)
+        bins, total_files_scanned = scan_and_bin_files(directories)
 
         # Scan output directory for existing files
         output_checksums = scan_output_directory(output_directory)
 
         # Generate markdown report
         output_file = "dryrun.md"
-        total_files_to_move, total_duplicates = write_dryrun_markdown_report(bins, output_checksums, output_file)
+        total_files_to_move, total_duplicates, is_verified = write_dryrun_markdown_report(
+            bins, output_checksums, total_files_scanned, output_file
+        )
 
         # End timing
         end_time = time.time()
         elapsed_time = end_time - start_time
 
+        # Display results
         print("\n" + "="*60)
         print(f"✓ Dry run complete")
-        print(f"✓ Total files to move: {total_files_to_move}")
-        print(f"✓ Total duplicates (skipped): {total_duplicates}")
+        print(f"✓ Total files scanned: {total_files_scanned}")
+        print(f"✓ Files to move: {total_files_to_move}")
+        print(f"✓ Duplicates (skipped): {total_duplicates}")
+
+        # Verification status
+        verification_symbol = "✓" if is_verified else "✗"
+        verification_color = "32" if is_verified else "31"  # Green or Red
+        print(f"{verification_symbol} Verification: \033[{verification_color}m{'PASSED' if is_verified else 'FAILED'}\033[0m")
+        print(f"  ({total_files_to_move} + {total_duplicates} = {total_files_to_move + total_duplicates})")
+
         print(f"✓ Report written to: {output_file}")
         print(f"✓ Process completed in: {format_elapsed_time(elapsed_time)}")
         print("="*60)

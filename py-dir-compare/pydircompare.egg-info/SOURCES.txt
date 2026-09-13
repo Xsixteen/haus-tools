@@ -1,0 +1,10 @@
+README.md
+pyproject.toml
+pydircompare/__init__.py
+pydircompare/compare.py
+pydircompare/sync.py
+pydircompare.egg-info/PKG-INFO
+pydircompare.egg-info/SOURCES.txt
+pydircompare.egg-info/dependency_links.txt
+pydircompare.egg-info/entry_points.txt
+pydircompare.egg-info/top_level.txt

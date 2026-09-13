@@ -1,0 +1,3 @@
+[console_scripts]
+pydircompare = pydircompare.compare:main
+pydirsync = pydircompare.sync:main
